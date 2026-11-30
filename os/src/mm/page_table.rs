@@ -1,5 +1,6 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 use super::{frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -57,6 +58,10 @@ impl PageTableEntry {
     /// The page pointered by page table entry is writable?
     pub fn writable(&self) -> bool {
         (self.flags() & PTEFlags::W) != PTEFlags::empty()
+    }
+    /// Whether user mode may access this page.
+    pub fn user_accessible(&self) -> bool {
+        self.flags().contains(PTEFlags::U)
     }
     /// The page pointered by page table entry is executable?
     pub fn executable(&self) -> bool {
@@ -142,6 +147,21 @@ impl PageTable {
     /// get the page table entry from the virtual page number
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.find_pte(vpn).map(|pte| *pte)
+    }
+    /// Count intermediate page-table frames missing from a virtual range.
+    pub(crate) fn frames_needed(&self, start: VirtPageNum, end: VirtPageNum) -> usize {
+        let mut missing = BTreeSet::new();
+        for number in start.0..end.0 {
+            let indexes = VirtPageNum(number).indexes();
+            let first = self.root_ppn.get_pte_array()[indexes[0]];
+            if !first.is_valid() {
+                missing.insert((indexes[0], None));
+                missing.insert((indexes[0], Some(indexes[1])));
+            } else if !first.ppn().get_pte_array()[indexes[1]].is_valid() {
+                missing.insert((indexes[0], Some(indexes[1])));
+            }
+        }
+        missing.len()
     }
     /// get the physical address from the virtual address
     pub fn translate_va(&self, va: VirtAddr) -> Option<PhysAddr> {

@@ -1,7 +1,7 @@
 //! Process management syscalls
 //!
-use alloc::sync::Arc;
-
+use crate::mm::{translated_byte_buffer, MapPermission, VirtAddr};
+use crate::timer::get_time_us;
 use crate::{
     fs::{open_file, OpenFlags},
     mm::{translated_refmut, translated_str},
@@ -10,6 +10,7 @@ use crate::{
         suspend_current_and_run_next,
     },
 };
+use alloc::sync::Arc;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -105,30 +106,88 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
 /// YOUR JOB: get time with second and microsecond
 /// HINT: You might reimplement it with virtual memory management.
 /// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    trace!("kernel:pid[{}] sys_get_time", current_task().unwrap().pid.0);
+    let time = get_time_us();
+    let sec = (time / 1_000_000).to_ne_bytes();
+    let usec = (time % 1_000_000).to_ne_bytes();
+
+    let mut buffer = [0_u8; core::mem::size_of::<TimeVal>()];
+    buffer[..sec.len()].copy_from_slice(sec.as_slice());
+    buffer[sec.len()..].copy_from_slice(usec.as_slice());
+
+    let token = current_user_token();
+    let buf = translated_byte_buffer(token, ts as *const u8, buffer.len());
+
+    let mut begin = 0;
+    for part in buf {
+        let end = begin + part.len();
+        part.copy_from_slice(&buffer[begin..end]);
+        begin = end;
+    }
+
+    0
+}
+/// Validate an aligned user range before converting its addresses to Sv39.
+fn user_map_range(start: usize, len: usize) -> Option<(VirtAddr, VirtAddr)> {
+    let start_va = VirtAddr::from(start);
+    if usize::from(start_va) != start || !start_va.aligned() {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    let end_va = VirtAddr::from(end);
+    if len != 0 && usize::from(VirtAddr::from(end - 1)) != end - 1 {
+        return None;
+    }
+    // Both endpoints can be canonical while the range crosses the Sv39 hole.
+    if end_va.0.checked_sub(start_va.0) != Some(len) {
+        return None;
+    }
+    Some((start_va, end_va))
 }
 
 /// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_mmap(start: usize, len: usize, port: usize) -> isize {
+    if port == 0 || port & !0x7 != 0 {
+        return -1;
+    }
+    let Some((start_va, end_va)) = user_map_range(start, len) else {
+        return -1;
+    };
+    if len == 0 {
+        return 0;
+    }
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    let perm = MapPermission::U | MapPermission::from_bits_truncate((port as u8) << 1);
+    if inner
+        .memory_set
+        .try_insert_framed_area(start_va, end_va, perm)
+    {
+        0
+    } else {
+        -1
+    }
 }
 
 /// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_munmap(start: usize, len: usize) -> isize {
+    let Some((start_va, end_va)) = user_map_range(start, len) else {
+        return -1;
+    };
+    if len == 0 {
+        return 0;
+    }
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    if inner
+        .memory_set
+        .unmap_user_range(start_va.floor(), end_va.ceil())
+    {
+        0
+    } else {
+        -1
+    }
 }
 
 /// change data segment size
@@ -143,19 +202,31 @@ pub fn sys_sbrk(size: i32) -> isize {
 
 /// YOUR JOB: Implement spawn.
 /// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
+pub fn sys_spawn(path: *const u8) -> isize {
+    let token = current_user_token();
+    let name = translated_str(token, path);
+
+    if let Some(file) = open_file(&name, OpenFlags::RDONLY) {
+        let data = file.read_all();
+        let task = current_task().unwrap();
+        let new_pid = task.spawn(&data) as isize;
+
+        return new_pid;
+    }
     -1
 }
 
 // YOUR JOB: Set task priority.
-pub fn sys_set_priority(_prio: isize) -> isize {
+pub fn sys_set_priority(prio: isize) -> isize {
     trace!(
         "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    if prio <= 1 {
+        return -1;
+    }
+    let task = current_task().unwrap();
+    task.inner_exclusive_access().prio = prio;
+
+    prio
 }

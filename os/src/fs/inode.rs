@@ -4,7 +4,7 @@
 //!
 //! `UPSafeCell<OSInodeInner>` -> `OSInode`: for static `ROOT_INODE`,we
 //! need to wrap `OSInodeInner` into `UPSafeCell`
-use super::File;
+use super::{File, Stat, StatMode};
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -125,6 +125,21 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     }
 }
 
+/// link a file
+pub fn link_file(old_name: &str, new_name: &str) -> bool {
+    ROOT_INODE.linkat(old_name, new_name)
+}
+
+/// Check whether the root directory contains this name.
+pub fn file_exists(name: &str) -> bool {
+    ROOT_INODE.find(name).is_some()
+}
+
+/// Remove a name from the root directory.
+pub fn unlink_file(old_name: &str) -> bool {
+    ROOT_INODE.unlinkat(old_name)
+}
+
 impl File for OSInode {
     fn readable(&self) -> bool {
         self.readable
@@ -155,5 +170,40 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+
+    fn stat(&self, buf: Vec<&mut [u8]>) -> bool {
+        if buf.iter().map(|part| part.len()).sum::<usize>() != core::mem::size_of::<Stat>() {
+            return false;
+        }
+        let inode = Arc::clone(&self.inner.exclusive_access().inode);
+        let inode_id = inode.get_inode_id();
+        let mode = if inode.is_dir() {
+            StatMode::DIR
+        } else {
+            StatMode::FILE
+        };
+
+        let stat = Stat {
+            dev: 0,
+            ino: inode_id as u64,
+            mode,
+            nlink: ROOT_INODE.get_num_links(inode_id),
+            pad: [0; 7],
+        };
+        // Serialize fields explicitly so the unused padding stays zero.
+        let mut bytes = [0u8; core::mem::size_of::<Stat>()];
+        bytes[0..8].copy_from_slice(&stat.dev.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&stat.ino.to_ne_bytes());
+        bytes[16..20].copy_from_slice(&stat.mode.bits().to_ne_bytes());
+        bytes[20..24].copy_from_slice(&stat.nlink.to_ne_bytes());
+
+        let mut offset = 0;
+        for part in buf {
+            let end = offset + part.len();
+            part.copy_from_slice(&bytes[offset..end]);
+            offset = end;
+        }
+        true
     }
 }

@@ -4,6 +4,7 @@ use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
 use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+use crate::mm::frame_allocator::FRAME_ALLOCATOR;
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -65,6 +66,87 @@ impl MemorySet {
             MapArea::new(start_va, end_va, MapType::Framed, permission),
             None,
         );
+    }
+    /// insert, return false when can not
+    pub(crate) fn try_insert_framed_area(
+        &mut self,
+        beg: VirtAddr,
+        end: VirtAddr,
+        perm: MapPermission,
+    ) -> bool {
+        let beg_vpn = beg.floor();
+        let end_vpn = end.ceil();
+
+        let num_pages = end_vpn.0 - beg_vpn.0;
+        let availables = FRAME_ALLOCATOR.exclusive_access().availables();
+        if availables < num_pages {
+            return false;
+        }
+
+        for vp in beg_vpn.0..end_vpn.0 {
+            let vpn = VirtPageNum(vp);
+            if self.translate(vpn).is_some_and(|pte| pte.is_valid()) {
+                return false;
+            }
+        }
+
+        if availables < num_pages + self.page_table.frames_needed(beg_vpn, end_vpn) {
+            return false;
+        }
+
+        self.insert_framed_area(beg, end, perm);
+
+        true
+    }
+    /// Validate all user pages before removing a range.
+    pub(crate) fn unmap_user_range(&mut self, start: VirtPageNum, end: VirtPageNum) -> bool {
+        for vpn in VPNRange::new(start, end) {
+            let user_page = self
+                .translate(vpn)
+                .is_some_and(|pte| pte.flags().contains(PTEFlags::V | PTEFlags::U));
+            if !user_page {
+                return false;
+            }
+        }
+        self.remove_mapped_pages(start, end);
+        true
+    }
+    fn remove_mapped_pages(&mut self, start: VirtPageNum, end: VirtPageNum) {
+        let mut right_part = None;
+
+        self.areas.retain_mut(|area| {
+            let area_start = area.vpn_range.get_start();
+            let area_end = area.vpn_range.get_end();
+            let cut_start = start.max(area_start);
+            let cut_end = end.min(area_end);
+
+            if cut_start >= cut_end {
+                return true;
+            }
+            // 保留删除区间右侧的页，把原有的 FrameTracker 一起移过去。
+            if cut_end < area_end {
+                right_part = Some(MapArea {
+                    vpn_range: VPNRange::new(cut_end, area_end),
+                    data_frames: area.data_frames.split_off(&cut_end),
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                });
+                area.vpn_range = VPNRange::new(area_start, cut_end);
+            }
+
+            if cut_start == area_start {
+                area.unmap(&mut self.page_table);
+                return false;
+            }
+
+            // 保留左侧，shrink_to 会解除从 cut_start 开始的映射。
+            area.shrink_to(&mut self.page_table, cut_start);
+            true
+        });
+
+        if let Some(area) = right_part {
+            self.areas.push(area);
+        }
     }
     /// remove a area
     pub fn remove_area_with_start_vpn(&mut self, start_vpn: VirtPageNum) {

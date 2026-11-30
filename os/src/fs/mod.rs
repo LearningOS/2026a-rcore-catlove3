@@ -3,6 +3,7 @@
 mod inode;
 mod stdio;
 
+use alloc::vec::Vec;
 use crate::mm::UserBuffer;
 
 /// trait File for all file types
@@ -15,6 +16,10 @@ pub trait File: Send + Sync {
     fn read(&self, buf: UserBuffer) -> usize;
     /// write to the file from buf, return the number of bytes written
     fn write(&self, buf: UserBuffer) -> usize;
+    /// Write file metadata into the buffer; return false when unsupported.
+    fn stat(&self, _buf: Vec<&mut [u8]>) -> bool {
+        false
+    }
 }
 
 /// The stat of a inode
@@ -46,5 +51,5 @@ bitflags! {
     }
 }
 
-pub use inode::{list_apps, open_file, OSInode, OpenFlags};
+pub use inode::{list_apps, open_file, OSInode, OpenFlags,link_file,file_exists,unlink_file};
 pub use stdio::{Stdin, Stdout};

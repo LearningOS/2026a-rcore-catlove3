@@ -1,6 +1,8 @@
 //! File and filesystem-related syscalls
-use crate::fs::{open_file, OpenFlags, Stat};
-use crate::mm::{translated_byte_buffer, translated_str, UserBuffer};
+
+use crate::config::PAGE_SIZE;
+use crate::fs::{link_file, open_file, unlink_file, OpenFlags, Stat};
+use crate::mm::{translated_byte_buffer, translated_str, PageTable, UserBuffer, VirtAddr};
 use crate::task::{current_task, current_user_token};
 
 pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> isize {
@@ -75,29 +77,72 @@ pub fn sys_close(fd: usize) -> isize {
     0
 }
 
-/// YOUR JOB: Implement fstat.
-pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_fstat NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Create another name for an existing file.
+pub fn sys_linkat(old_path: *const u8, new_path: *const u8) -> isize {
+    let token = current_user_token();
+    let old_name = translated_str(token, old_path);
+    let new_name = translated_str(token, new_path);
+
+    if old_name.eq(&new_name) {
+        return -1;
+    }
+
+    if link_file(&old_name, &new_name) {
+        0
+    } else {
+        -1
+    }
 }
 
-/// YOUR JOB: Implement linkat.
-pub fn sys_linkat(_old_name: *const u8, _new_name: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_linkat NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Remove a name from the root directory.
+pub fn sys_unlinkat(path: *const u8) -> isize {
+    let token = current_user_token();
+    let name = translated_str(token, path);
+
+    if unlink_file(&name) {
+        0
+    } else {
+        -1
+    }
 }
 
-/// YOUR JOB: Implement unlinkat.
-pub fn sys_unlinkat(_name: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_unlinkat NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Copy file metadata into a writable user buffer.
+/// 跨页写回和地址校验经 OpenAI Codex 协作实现，说明见 reports/lab4.md。
+pub fn sys_fstat(fd: usize, st: *mut Stat) -> isize {
+    let task = current_task().unwrap();
+    let (file, token) = {
+        let inner = task.inner_exclusive_access();
+        let Some(file) = inner.fd_table.get(fd).and_then(Option::as_ref) else {
+            return -1;
+        };
+        (file.clone(), inner.memory_set.token())
+    };
+
+    // Validate the entire destination before creating mutable page slices.
+    let size = core::mem::size_of::<Stat>();
+    let mut address = st as usize;
+    let Some(end) = address.checked_add(size) else {
+        return -1;
+    };
+    let page_table = PageTable::from_token(token);
+    while address < end {
+        let va = VirtAddr::from(address);
+        if usize::from(va) != address {
+            return -1;
+        }
+        let Some(pte) = page_table.translate(va.floor()) else {
+            return -1;
+        };
+        if !pte.is_valid() || !pte.readable() || !pte.writable() || !pte.user_accessible() {
+            return -1;
+        }
+        address += (PAGE_SIZE - va.page_offset()).min(end - address);
+    }
+
+    let buffer = translated_byte_buffer(token, st as *const u8, size);
+    if file.stat(buffer) {
+        0
+    } else {
+        -1
+    }
 }

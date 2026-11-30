@@ -3,7 +3,8 @@ use super::{
     SuperBlock,
 };
 use crate::BLOCK_SZ;
-use alloc::sync::Arc;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::{Arc, Weak};
 use spin::Mutex;
 ///An easy file system on block
 pub struct EasyFileSystem {
@@ -15,6 +16,10 @@ pub struct EasyFileSystem {
     pub data_bitmap: Bitmap,
     inode_area_start_block: u32,
     data_area_start_block: u32,
+    /// Share one in-memory inode between all handles to the same file.
+    pub(crate) inode_cache: BTreeMap<u32, Weak<Inode>>,
+    /// Files with no names whose open handles still need their contents.
+    pub(crate) unlinked_inodes: BTreeSet<u32>,
 }
 
 type DataBlock = [u8; BLOCK_SZ];
@@ -45,6 +50,8 @@ impl EasyFileSystem {
             data_bitmap,
             inode_area_start_block: 1 + inode_bitmap_blocks,
             data_area_start_block: 1 + inode_total_blocks + data_bitmap_blocks,
+            inode_cache: BTreeMap::new(),
+            unlinked_inodes: BTreeSet::new(),
         };
         // clear all blocks
         for i in 0..total_blocks {
@@ -99,6 +106,8 @@ impl EasyFileSystem {
                     ),
                     inode_area_start_block: 1 + super_block.inode_bitmap_blocks,
                     data_area_start_block: 1 + inode_total_blocks + super_block.data_bitmap_blocks,
+                    inode_cache: BTreeMap::new(),
+                    unlinked_inodes: BTreeSet::new(),
                 };
                 Arc::new(Mutex::new(efs))
             })
@@ -128,6 +137,13 @@ impl EasyFileSystem {
     /// Allocate a new inode
     pub fn alloc_inode(&mut self) -> u32 {
         self.inode_bitmap.alloc(&self.block_device).unwrap() as u32
+    }
+
+    /// Return an unused inode slot to the inode bitmap.
+    pub fn dealloc_inode(&mut self, inode_id: u32) {
+        assert_ne!(inode_id, 0, "the root inode must not be reclaimed");
+        self.inode_bitmap
+            .dealloc(&self.block_device, inode_id as usize);
     }
 
     /// Allocate a data block
