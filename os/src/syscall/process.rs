@@ -7,6 +7,8 @@ use crate::{
     },
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+use crate::mm::translated_byte_buffer;
+use crate::timer::get_time_us;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -151,12 +153,30 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
 /// YOUR JOB: get time with second and microsecond
 /// HINT: You might reimplement it with virtual memory management.
 /// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_get_time",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    let token = current_user_token();
+
+    let time = get_time_us();
+    let sec = (time / 1_000_000).to_ne_bytes();
+    let usec = (time % 1_000_000).to_ne_bytes();
+    let mut info = [0u8;core::mem::size_of::<TimeVal>()];
+    info[..sec.len()].copy_from_slice(sec.as_slice());
+    info[sec.len()..].copy_from_slice(usec.as_slice());
+
+    let buf = translated_byte_buffer(token,ts as *const u8,core::mem::size_of::<TimeVal>());
+
+    let mut begin = 0;
+    for buffer in buf{
+        buffer.copy_from_slice(&info[begin..begin + buffer.len()]);
+        begin += buffer.len();
+    }
+
+
+    0
 }
 
 /// mmap syscall

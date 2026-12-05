@@ -49,6 +49,20 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// available resources count for lock
+    pub lock_available: Vec<usize>,
+    /// already allocated resource count for each thread for lock
+    pub lock_allocation: Vec<Vec<usize>>,
+    /// need but not allocated resource count for threads for lock
+    pub lock_need: Vec<Vec<usize>>,
+    /// available resources count for semaphore
+    pub sem_available: Vec<usize>,
+    /// already allocated resource count for each thread for semaphore
+    pub sem_allocation: Vec<Vec<usize>>,
+    /// need but not allocated resource count for threads for semaphore
+    pub sem_need: Vec<Vec<usize>>,
+    /// whether detect deadlock
+    pub detect: bool,
 }
 
 impl ProcessControlBlockInner {
@@ -68,7 +82,25 @@ impl ProcessControlBlockInner {
     }
     /// allocate a new task id
     pub fn alloc_tid(&mut self) -> usize {
-        self.task_res_allocator.alloc()
+        let tid = self.task_res_allocator.alloc();
+
+        let m = self.lock_available.len();
+        while self.lock_allocation.len() <= tid {
+            self.lock_allocation.push(vec![0; m]);
+            self.lock_need.push(vec![0; m]);
+        }
+        self.lock_allocation[tid].fill(0);
+        self.lock_need[tid].fill(0);
+
+        let m = self.sem_available.len();
+        while self.sem_allocation.len() <= tid {
+            self.sem_allocation.push(vec![0; m]);
+            self.sem_need.push(vec![0; m]);
+        }
+        self.sem_allocation[tid].fill(0);
+        self.sem_need[tid].fill(0);
+
+        tid
     }
     /// deallocate a task id
     pub fn dealloc_tid(&mut self, tid: usize) {
@@ -81,6 +113,50 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+    /// detect dead lock
+    pub fn test_dead(&self,for_lock: bool) -> bool {
+        let (available, allocation, need) = if for_lock {
+            (&self.lock_available, &self.lock_allocation, &self.lock_need)
+        } else {
+            (&self.sem_available, &self.sem_allocation, &self.sem_need)
+        };
+
+        let mut work = available.clone();
+        let mut finish = vec![false; allocation.len()];
+
+
+        loop {
+            let mut flag = false;
+            for idx in 0..finish.len() {
+                let mut ok = true;
+                if finish[idx] {
+                    continue;
+                }
+
+                for jdx in 0..work.len() {
+                    if need[idx][jdx] > work[jdx] {
+                        ok = false;
+                        break;
+                    }
+                }
+
+                if ok {
+                    flag = true;
+                    finish[idx] = true;
+                    for j in 0..work.len() {
+                        work[j] += allocation[idx][j];
+                    };
+                    break;
+                }
+            }
+
+            if !flag {
+                break;
+            }
+        }
+
+        finish.contains(&false)
     }
 }
 
@@ -119,6 +195,13 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    lock_available: Vec::new(),
+                    lock_allocation: Vec::new(),
+                    lock_need: Vec::new(),
+                    sem_need: Vec::new(),
+                    sem_available: Vec::new(),
+                    sem_allocation: Vec::new(),
+                    detect: false,
                 })
             },
         });
@@ -245,6 +328,13 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    lock_available: Vec::new(),
+                    lock_allocation: Vec::new(),
+                    lock_need: Vec::new(),
+                    sem_need: Vec::new(),
+                    sem_available: Vec::new(),
+                    sem_allocation: Vec::new(),
+                    detect: false,
                 })
             },
         });
